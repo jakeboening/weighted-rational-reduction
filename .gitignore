@@ -1,0 +1,10 @@
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.synctex.gz
+workflow.pdf
+wrr_preprint.pdf
+__pycache__/
+.DS_Store

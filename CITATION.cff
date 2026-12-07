@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use or refer to this paper, please cite it as below."
+type: article
+title: "Weighted Rational Reduction: Formulation and Validation"
+authors:
+  - family-names: Boening
+    given-names: "Jacob A."
+date-released: 2026-12-06
+doi: 10.5281/zenodo.24915469
+url: "https://doi.org/10.5281/zenodo.24915469"
+repository-code: "https://github.com/jakeboening/weighted-rational-reduction"
+license: CC-BY-4.0
+keywords:
+  - Weighted Rational Reduction
+  - reduced-order modeling
+  - model order reduction
+  - harmonic frequency sweep
+  - rational Krylov
+  - least-squares Petrov-Galerkin
+  - finite element method
+  - openCFS
+  - acoustics
+  - multiphysics

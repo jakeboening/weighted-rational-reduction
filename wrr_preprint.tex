@@ -1,0 +1,642 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{bm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black,pdftitle={Weighted Rational Reduction: Formulation and Validation},pdfauthor={Jacob A. Boening}]{hyperref}
+\usepackage{listings}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{black!20},
+  backgroundcolor=\color{black!3},
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  columns=fullflexible
+}
+
+\newsavebox{\noteboxcontent}
+\newenvironment{notebox}[1]{%
+  \par\medskip\noindent
+  \begin{lrbox}{\noteboxcontent}%
+    \begin{minipage}{\dimexpr\linewidth-2\fboxsep-2\fboxrule\relax}
+    \small\textbf{#1.}\space
+}{%
+    \end{minipage}%
+  \end{lrbox}%
+  \fcolorbox{black!25}{black!3}{\usebox{\noteboxcontent}}%
+  \par\medskip
+}
+
+\title{\textbf{Weighted Rational Reduction: Formulation and Validation}}
+\author{Jacob A. Boening}
+\date{6 November 2026 \quad (Preprint release: 6 December 2026)}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Weighted Rational Reduction (WRR) replaces repeated full-size harmonic solves with a basis built from a few
+shift factorizations, then answers frequency queries in reduced coordinates. It was developed for and implemented
+in openCFS, an open-source finite-element multiphysics software framework. The specific proposed contribution
+is the use of a snapshot envelope of componentwise backward-error scales in residual-based basis construction.
+The surrounding reduction, greedy sampling and QR machinery has prior art. This paper presents the formulation
+and its implementation, separates snapshot gates from training indicators and final diagnostics, and provides
+reproducible public comparisons, including negative weighting and small-model timing results. The tested final
+projections agree with independent full-order solutions at the sampled frequencies; neither backward error nor
+those comparisons certify forward accuracy throughout a continuous band.
+\end{abstract}
+
+\begin{notebox}{Note on adaptive training policy}
+The native openCFS WRR implementation retains fixed-grid training by default. Enabling the optional
+adaptive-training policy activates the adaptive candidate-grid refinement described here; leaving it disabled
+keeps fixed-grid training active. The native measurements below use adaptive training and do not establish a
+general advantage over fixed-grid WRR.
+\end{notebox}
+
+\section{Symbols and nomenclature}
+
+The harmonic convention is $\operatorname{Re}\{\bm{x}(\omega)e^{+\mathrm{i}\omega t}\}$, with $\mathrm{i}^2=-1$,
+time $t$ in seconds, frequency $f$ in Hz and $\omega=2\pi f$ in $\mathrm{rad}\,\mathrm{s}^{-1}$. Thus the usual
+second-order block is $K+\mathrm{i}\omega C-\omega^2 M$, with stiffness $K$, damping $C$ and mass $M$, consistent
+with openCFS assembly. A coupled physical state may contain displacement (m), acoustic pressure (Pa) and
+electric potential (V); its entries and equation rows do not share one physical unit.
+
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt,parsep=0pt]
+  \item $n, Q, N_f$ --- System size, affine-term count and query-frequency count.
+  \item $\bm{A}_q, \theta_q, \bm{b}_q, \bm{x}$ --- Operator pieces, frequency laws, load pieces and state; $\bm{A}(\omega)\bm{x}(\omega)=\bm{b}(\omega)$.
+  \item $\bm{D}_r, \bm{D}_c, \widehat{\cdot}$ --- Diagonal equilibration and scaled quantities; $\bm{x}_{\mathrm{physical}}=\bm{D}_c\widehat{\bm{x}}$.
+  \item $\bm{V}, \bm{y}, r$ --- Trial basis, reduced coordinates and rank; $\widehat{\bm{x}}\approx \bm{V}\bm{y}$.
+  \item $s_j, k, m, \ell$ --- Angular-frequency shifts, factorization count, directions per shift and derivative order; $(\ell)$ denotes $\omega$-differentiation.
+  \item $e_i, \bm{D}, \bm{H}$ --- Snapshot envelope, residual weight and acoustic row metric (distinct roles).
+  \item $Z, U, \bm{R}, G, \bm{h}$ --- Residual columns, thin QR factors, reduced least-squares matrix and load.
+  \item $\beta, \rho, \eta, g, \mathcal{T}$ --- Snapshot backward error, residual norm, indicator, focus output and training grid.
+  \item $\mathcal{A}, N_A, \tau, \delta, \alpha$ --- Anchor set and size, indicator target, resolution allowance and fraction.
+  \item $L, M_I, h_I, q_I$ --- Lipschitz and curvature bounds, interval width and midpoint defect.
+  \item $E_o, E_f, T, T_{\mathrm{full}}$ --- Output/field errors (dimensionless) and candidate/reference times (s).
+  \item $|\cdot|, \|\cdot\|_2, {}^*, {}^T$ --- Componentwise modulus, Euclidean norm, conjugate transpose and ordinary transpose.
+  \item LSPG --- Least-squares Petrov--Galerkin.
+\end{itemize}
+
+\section{The harmonic-sweep problem}
+
+For a fixed design, a frequency sweep solves a sparse complex linear system at many angular frequencies $\omega$.
+Coupled fields can make the system indefinite, nonsymmetric and unevenly scaled. A direct baseline typically
+updates or rebuilds its numeric factorization at each frequency. WRR pays for a smaller number of shift
+factorizations, reuses their factors for additional basis directions, and projects the frequency family. This is
+useful when the saved full-size work exceeds basis construction and output costs.
+
+The implementation builds on \emph{openCFS}, whose finite-element assembly, coupled-field models and solver infrastructure
+provide the foundation \cite{wrr_opencfs}. Reproduction materials and experimental conditions are described in
+Appendix~\ref{sec:reproducibility}.
+
+\section{Contribution and related work}
+
+To our knowledge, using a snapshot envelope of the equationwise scales $|\bm{A}||\bm{x}|+|\bm{b}|$ to weight
+residual-based basis construction is new. The proposed contribution is the particular weighting rule in
+Eq.~\eqref{eq:weighting}; its effect on accuracy depends on the system, basis and output.
+
+Residual-greedy structural-acoustic reduction already combines snapshot solutions with least-squares projection:
+Jelich et al., Eqs.~(14)--(17), minimize the unweighted residual and choose the largest relative residual
+\cite{wrr_jelich}. Preconditioned LSPG already permits a matrix inside the residual norm; WRR specializes that
+idea through its diagonal envelope, rather than introducing weighted projection itself \cite{wrr_lindsay}.
+Reference-state and dimensionally consistent scaling are also established \cite{wrr_parish}. Compact rational
+Krylov methods already combine small residual least-squares problems, factorization reuse and greedy shifts
+\cite{wrr_bruyninckx}. Sommer et al., Eqs.~(6) and (10)--(13), factor weighted affine residual columns using an
+SVD to evaluate their norm stably \cite{wrr_sommer}. Their general positive-definite norm can accommodate
+$D^* D$, while the choice of a snapshot-envelope weight remains a separate construction. Floch et al.,
+Eqs.~(16)--(18), reuse a growing snapshot space as a deflation preconditioner for full-order shift solves; their
+Eqs.~(25)--(26) guide adaptive sampling with a relative residual \cite{wrr_floch}. This differs from weighting the
+reduced residual by Eq.~\eqref{eq:weighting}. Stable affine residual evaluation and small minimal-residual
+formulations also predate this implementation \cite{wrr_buhr,wrr_balabanov}. No novelty is claimed for these
+ingredients.
+
+Adaptive training-set construction is also established: Chellappa et al.\ interpolate an error estimator to select
+and remove training samples \cite{wrr_chellappa}. The sampling rule below uses local interpolation defects to
+allocate residual evaluations; adaptive sampling itself is not a novelty claim.
+
+\section{Mathematical construction}
+
+\subsection{Affine family and scaled coordinates}
+
+The native sweep constructs a fixed-matrix family
+\begin{equation}\label{eq:affine}
+  \begin{aligned}
+    \bm{A}(\omega) &= \sum_{q=1}^{Q} \theta_q(\omega)\bm{A}_q, \\
+    \bm{A}(\omega)\bm{x}(\omega) &= \bm{b}(\omega), \\
+    \bm{b}(\omega) &= \bm{b}_0 + \sum_{q=1}^{Q} \theta_q(\omega)\bm{b}_q .
+  \end{aligned}
+\end{equation}
+Eliminated prescribed values contribute to the load. Additional zero-matrix affine pieces can represent
+frequency-dependent loads. Native polynomial laws remain explicit; other scalar input laws are represented by
+checked Chebyshev interpolation. The adapter checks inputs, never response data. The native affine checks use
+three full-assembly samples; input interpolation and compression have separate checks at independent and requested
+frequencies. These finite checks are not analytic identities over an entire band.
+
+\subsection{Input laws: sampling and a round-off floor}
+
+The route samples the input laws, never the response. At $9, 17, 33, \dots$ Chebyshev--Lobatto nodes over the band
+$[\omega_{\min}, \omega_{\max}]$ it assembles the affine coefficients and the whole right-hand side, loads and
+eliminated prescribed values as the native assembly returns them, and accepts the series only when an independent
+check, at points that are not fitting nodes and at the requested frequencies, agrees to $10^{-13}$. Every
+right-hand-side entry is judged against its own largest sampled magnitude, every operator coefficient against its
+own envelope.
+
+One floor sits inside that check. A right-hand-side entry below $1/64$ of the largest entry of its own vector is
+quadrature round-off and not a law to resolve, so it is held to $10^{-13}$ of that floor rather than to $10^{-13}$
+of its own size. At an input tolerance of $10^{-13}$ the floor is 7 ulps of the vector's largest entry, which is
+what round-off is; asking round-off to reproduce itself relative to its own size is not reachable at any node
+count. Without the floor a second-order mesh could not be fitted at all: interior entries stay at a fraction of a
+ulp of the largest entry however many nodes are added, and the fit followed that round-off up to the 512~MiB
+sample cap instead of stopping.
+
+The floor belongs to the load vector only. Entries of one load vector share units, so a fraction of its largest
+entry is a fair scale for round-off. The coefficients of the operator pieces do not: they multiply different
+matrices and carry $1$, $\omega$, $\omega^2$ and loss terms, so one floor over them would judge one quantity
+against another, loosen a check the operator side already passes and admit a coefficient law that the band does
+not resolve. They keep their per-entry check, at $10^{-15}$ or better at every node count.
+
+Nothing else is excused. A band whose law genuinely needs more nodes than the sample cap admits still stops the
+input fit: on the second-order duct the cap falls after 257 nodes, and no grid in the ladder is left to try. The
+fit record in \texttt{general-model.json} keeps the policy as \texttt{roundoff\_entry\_fraction} ($1/64$) and
+\texttt{roundoff\_load\_floor} (the absolute floor used, in the load's own units), so the floor a run accepted can
+be read back from it.
+
+The implementation applies two-sided equilibration to a three-frequency matrix envelope:
+\begin{equation}\label{eq:equilibration}
+  \widehat{\bm{A}}_q = \bm{D}_r \bm{A}_q \bm{D}_c, \qquad
+  \widehat{\bm{b}} = \bm{D}_r \bm{b}, \qquad
+  \bm{x} = \bm{D}_c \widehat{\bm{x}} .
+\end{equation}
+It uses twelve Ruiz iterations, transforming all loads and prescribed-value contributions consistently. Below,
+$\bm{A}, \bm{b}, \bm{x}$ denote these scaled quantities unless physical coordinates are stated. Matrix
+equilibration and the subsequent residual weighting are different operations.
+
+\subsection{Shift solves, derivatives and refinement}
+
+Assume $\bm{A}(s)$ is nonsingular and the operator and load laws have the derivatives required at the shift.
+Differentiating the equation gives the moment recurrence
+\begin{equation}\label{eq:moments}
+  \bm{A}(s)\bm{x}^{(\ell)}(s) = \bm{b}^{(\ell)}(s)
+  - \sum_{j=0}^{\ell-1} \binom{\ell}{j} \bm{A}^{(\ell-j)}(s)\bm{x}^{(j)}(s), \qquad 0 \leq \ell < m .
+\end{equation}
+One full-size factorization can therefore supply several directions. The selected route uses a compact local
+Taylor companion, with an augmented load coordinate when needed, instead of constructing a large companion matrix.
+In exact arithmetic this motivates the same initial Taylor span. In floating point, deferred corrections use
+frozen right-hand sides from uncorrected precursors; corrected independent columns are reorthogonalized before
+entering the trial basis. This arithmetic distinction requires forward validation.
+
+Every corrected solve is checked against its \emph{own} right-hand side using
+\begin{equation}\label{eq:berr}
+  \beta(\bm{x}; \bm{A}, \bm{b}) = \max_i
+  \frac{\lvert \bm{b} - \bm{A}\bm{x} \rvert_i}{\bigl(\lvert \bm{A} \rvert \lvert \bm{x} \rvert + \lvert \bm{b} \rvert\bigr)_i} .
+\end{equation}
+The operational strict check floors its denominator at the smallest normal floating-point value, rejects nonfinite
+results, and requires $\beta \leq 10^{-12}$. Up to three refinement corrections are allowed, with early exit at
+$10^{-15}$. This is a \emph{snapshot} gate, not completed-sweep admission. Componentwise residual scales are
+classical; LAPACK BERR is relevant prior practice \cite{wrr_lapack}. The complex magnitude and safe-minimum
+conventions here are not bitwise identical to those of \texttt{ZGERFS}.
+
+\subsection{Snapshot-envelope residual weighting}
+
+Let $\bm{x}(s_j)$ be the accepted solution seed at shift $s_j$, as distinct from its derivative solves. Define
+\begin{equation}\label{eq:weighting}
+  \begin{aligned}
+    e_i &= \max_j \bigl(\lvert \bm{A}(s_j) \rvert \lvert \bm{x}(s_j) \rvert + \lvert \bm{b}(s_j) \rvert\bigr)_i, \\
+    D_{ii} &= \frac{1}{\max(e_i, 10^{-300})}, \\
+    \bm{y}(\omega) &= \operatorname*{arg\,min}_{\bm{y}} \bigl\lVert \bm{D}\bigl(\bm{b}(\omega) - \bm{A}(\omega)\bm{V}\bm{y}\bigr) \bigr\rVert_2 .
+  \end{aligned}
+\end{equation}
+The envelope grows as shifts are added; the selected configuration does not freeze the weights. Candidate
+directions are normalized and twice reorthogonalized against the current Euclidean basis in scaled coordinates.
+QR discards small new directions at the configured basis tolerance. The weighting acts on the residual projection
+and hence on subsequent greedy choices; it does not directly define the snapshot orthogonalization.
+
+The weight has a useful fixed-span scaling property. With inactive floors, positive diagonal changes
+$\bm{A}' = L\bm{A}C$, $\bm{b}' = L\bm{b}$, $\bm{x}' = C^{-1}\bm{x}$ and $\bm{V}' = C^{-1}\bm{V}$ give $e' = Le$
+and $D' = DL^{-1}$. Consequently $D'(\bm{b}' - \bm{A}'\bm{V}'\bm{y}) = D(\bm{b} - \bm{A}\bm{V}\bm{y})$: the
+residual objective is invariant under these equation and state-unit rescalings. This does not establish invariance
+of the complete algorithm, whose truncation, floating-point floors and input-based focus selection can change.
+
+The norm in Eq.~\eqref{eq:weighting} uses an envelope denominator from earlier seeds and a 2-norm. The actual
+query backward error uses that query's denominator and a maximum norm. Without additional comparison bounds
+between those denominators, one does not bound the other. Neither quantity alone bounds forward error.
+
+\subsection{QR reduction and greedy sampling}
+
+For the current basis, form a residual space and retain its thin $R$ factor:
+\begin{equation}\label{eq:qr}
+  \begin{aligned}
+    Z &= \bm{D}[\bm{A}_1\bm{V}, \dots, \bm{A}_Q\bm{V}, \bm{b}_0, \dots, \bm{b}_Q] = U\bm{R}, \qquad U^* U = I, \\
+    G(\omega) &= \sum_q \theta_q(\omega)\bm{R}_q, \\
+    \bm{h}(\omega) &= \bm{R}_b[1, \theta_1(\omega), \dots, \theta_Q(\omega)]^T, \\
+    \rho(\omega) &= \min_{\bm{y}} \lVert \bm{h} - G\bm{y} \rVert_2
+                 = \min_{\bm{y}} \lVert \bm{D}(\bm{b} - \bm{A}\bm{V}\bm{y}) \rVert_2 .
+  \end{aligned}
+\end{equation}
+The equality is exact in exact arithmetic. Queries use only small matrices; no normal equations are formed. The
+implementation groups equation rows by structural piece support, computes local QR factors of active columns,
+embeds those factors in the global column order, and factors their stack. Streaming bounds tall temporary storage.
+Structurally zero columns are omitted locally; all equation rows remain represented. The method does not require
+storing the global $U$.
+
+The selected route starts with full-order solves at three evenly spaced shifts. Its finite candidate grid is
+distinct from these shifts and from the requested output frequencies. Let $g(\omega) = c^*\bm{D}_c\bm{V}\bm{y}(\omega)$
+be the predicted physical focus output from the training LSPG solution. The coordinate selector $c$ is chosen by
+the largest input-load envelope entry, without a reference response. For fixed anchors $\mathcal{A}$ (the
+requested frequencies), the training indicator is
+\begin{equation}\label{eq:indicator}
+  \begin{aligned}
+    \eta(\omega) &= \rho(\omega)\max\!\left(1, \frac{\operatorname{median}_{\nu\in\mathcal{A}}|g(\nu)|}{\max(|g(\omega)|, 10^{-300})}\right), \\
+    s_{\mathrm{next}} &= \operatorname*{arg\,max}_{\omega\in\mathcal{T}} \eta(\omega) .
+  \end{aligned}
+\end{equation}
+The anchor median is recomputed after each basis/weight update and held fixed during that stage's grid refinement.
+The next shift maximizes the sampled indicator. Repeating an identical enrichment stops training with its true
+above-target maximum recorded. A repeated enrichment, exhausted shift budget or absence of independent new
+directions can end training above target.
+
+\subsection{Training-grid resolution and optimal allocation}
+
+For a fixed basis, weights and focus normalization, grid selection can be posed as minimizing the number of
+indicator evaluations subject to resolving its maximum within an additive tolerance $\delta$. If $\eta$ is
+$L$-Lipschitz on $[a,b]$, a grid with fill distance $h_{\mathcal{T}} = \sup_{\omega}\min_{s\in\mathcal{T}}|\omega - s|$
+satisfies
+\begin{equation}\tag{8a}\label{eq:8a}
+  0 \leq \sup_{[a,b]}\eta - \max_{\mathcal{T}}\eta \leq L h_{\mathcal{T}} .
+\end{equation}
+Among $N$-point grids constrained to include both endpoints, equal spacing minimizes the fill distance,
+$h_{\mathcal{T}} = (b-a)/(2(N-1))$. For $L>0$, the smallest such worst-case budget is
+$N = 1 + \lceil L(b-a)/(2\delta) \rceil$, with at least two nodes. This is a conditional optimality statement for
+a known regularity bound and a stated search tolerance.
+
+Where $\eta$ is twice differentiable, a valid interval bound $M_I \geq \sup_I |\eta''|$ gives the standard
+linear-interpolation remainder \cite{wrr_fnc}. With interval width $h_I$,
+\begin{equation}\tag{8b}\label{eq:8b}
+  \|\eta - \mathcal{I}_{\mathcal{T}}\eta\|_\infty \leq \max_I \frac{M_I h_I^2}{8} \leq \delta, \qquad
+  h_I \leq \sqrt{\frac{8\delta}{M_I}} \quad (M_I > 0) .
+\end{equation}
+The interpolant's maximum is attained at a node, so this also bounds the missed maximum by $\delta$. A continuous
+allocation model minimizes $\int_a^b \nu(\omega)\,d\omega$ subject to $M(\omega)/(8\nu(\omega)^2) \leq \delta$.
+Its minimizing node density is $\nu_*(\omega) = \sqrt{M(\omega)/(8\delta)}$. This density describes asymptotic
+interval allocation; a finite mesh must also honor mandatory anchors, integer counts and interval suprema. It is
+not a general finite-grid optimality theorem. At indicator kinks or rank loss, the curvature hypothesis may fail.
+
+The opt-in adaptive implementation estimates local resolution empirically. Starting from all requested frequencies
+and endpoints, two mandatory bisection levels sample midpoints and quarter points. Subsequent checks evaluate each
+interval midpoint $m_I$ and bisect where
+\begin{equation}\tag{8c}\label{eq:8c}
+  q_I = \left|\eta(m_I) - \frac{\eta(a_I) + \eta(b_I)}{2}\right| > \delta, \qquad
+  \delta = \alpha \max\!\bigl(\tau, \max_{\mathrm{sampled}}\eta\bigr) .
+\end{equation}
+Here $\alpha$ controls search effort relative to the indicator scale, and $\tau$ is the sampled training target.
+The controls used with adaptive training enabled are listed in Table~\ref{tab:controls}. Each basis update
+invalidates all indicator values and restarts the resolution check. A budget-limited search is recorded as
+unresolved and cannot declare that the training target has been reached.
+
+A midpoint defect is not an upper bound on interpolation error: a narrow peak or an oscillation can be invisible
+at all sampled nodes. Thus this implementation provides empirical refinement, not certified optimal sampling or a
+continuous-band guarantee. With a valid bound, continuous indicator admission would instead require
+$\max_{\mathcal{T}}\eta + \delta \leq \tau$. Even that would bound an indicator, not forward error.
+
+\subsection{The two final projections}
+
+The final projection is selected from the operator. For a positive-frequency band and scaled-coordinate
+row/column factors $d_r, d_c$, define
+\begin{equation}\tag{9}\label{eq:finalproj}
+  \begin{aligned}
+    H_{ii}(\omega) &= \frac{d_{c,i}}{d_{r,i}}
+    \begin{cases}
+      \omega^{-2}, & i\text{ is an acoustic-pressure equation}, \\
+      1, & \text{otherwise},
+    \end{cases} \\
+    \bm{V}^*\bm{H}(\omega)\bm{A}(\omega)\bm{V}\bm{y} &= \bm{V}^*\bm{H}(\omega)\bm{b}(\omega) .
+  \end{aligned}
+\end{equation}
+If $\bm{H}^{1/2}\bm{A}\bm{H}^{-1/2}$ passes a relative transpose-symmetry check at the endpoints and midpoint,
+with tolerance $2\times 10^{-12}$, the implementation uses this complex row-metric Galerkin system after an
+$R$-only change of coordinates preserving the trial span. Those sampled checks do not prove symmetry everywhere.
+Otherwise it retains the full-row weighted LSPG projection of Eq.~\eqref{eq:qr}. The metric $\bm{H}$ is distinct
+from the snapshot-envelope $\bm{D}$. In particular, the Galerkin branch does not minimize the training residual.
+Transpose symmetry motivates the branch selection but does not ensure a stable or nonsingular reduced system. In
+particular, projection of an indefinite operator can be singular even when the full operator is invertible, and a
+complex trial basis does not generally preserve transpose symmetry under conjugate testing. Both final branches
+therefore require independent forward validation. They use small solves, with full reconstruction only as outputs
+require.
+
+\section{Current implementation and validation contract}
+
+The implementation extends openCFS assembly, classic harmonic solving and its regular result pipeline
+\cite{wrr_opencfs}. C++ captures qualified affine inputs and supplies native sparse/dense linear-algebra providers;
+embedded Python orchestrates basis construction and queries. The WRR route is an optional build/runtime feature of
+a WRR-enabled openCFS build. Adaptive training is a separate opt-in policy: by default, training uses a fixed
+candidate grid of $N \geq 2$ points, and fixed-grid and adaptive-grid policies are mutually exclusive.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.95\linewidth]{workflow.pdf}
+  \caption{Construction weights $D$ and the final acoustic metric $H$ have different roles. Output generation does not imply accuracy admission.}
+  \label{fig:workflow}
+\end{figure}
+
+Memory controls retire native validation data and duplicate operator storage after checks, stream QR blocks,
+release numeric factors after each shift, and reuse dead private workspaces. These optimize storage rather than
+change tolerances. The packaged macOS, Linux and Windows environments request one thread for CFS, OpenMP and BLAS;
+on macOS the Accelerate limit is set by \texttt{VECLIB\_MAXIMUM\_THREADS=1}. Native results retain their requested
+definitions and schedules. Provably linear eligible histories can be projected; fields and other outputs use
+reconstructed native solutions. There is no compact sweep file or integrated pole output.
+
+Three different validation roles must be kept separate. Snapshot backward-error gates decide whether a solve can
+contribute to construction. Training indicators choose shifts and report stopping behavior. Final actual-system
+backward errors, if enabled, are diagnostic only; the qualified helper disables them by default. Completion is
+recorded separately from accuracy admission. There is no automatic native fallback or comparison with a full-order
+response inside the route. Independent full-order comparisons therefore belong to the validation harness, not the
+construction algorithm.
+
+\section{Public measurements and their interpretation}
+
+The native measurements use adaptive training and public generators, one CPU thread and three repetitions on an
+x86-64 Linux desktop. The native comparison uses fresh classic \texttt{cfs} solutions with PARDISO and the
+qualified WRR runtime with MUMPS shift factors. Both write the requested native fields and histories at every
+query. The public piezo ring is tested at its original resolution and with uniform eightfold subdivisions in each
+mesh direction; its geometry and material definitions are unchanged. Thus this is an implementation comparison
+including assembly/output avoidance, not a same-solver measurement of weighting alone.
+
+Controlled algebraic systems isolate the projection norm: a damped oscillator chain with unequal loads and a
+nonsymmetric perturbation, on the same equilibrated operators. Independent SuperLU solves in physical coordinates
+supply truth at every query, unavailable to construction. The fixed comparison asserts identical basis bytes. The
+adaptive comparison runs each estimator independently. The final branch is asserted from the operator, then
+checked against truth. The native writer comparison and the algebraic oracle exercise different parts of the
+validation contract.
+
+\begin{table}[t]
+  \centering
+  \caption{Public sweep comparisons: 201 query frequencies per case, median elapsed times over three repetitions. Errors are dimensionless.}
+  \label{tab:public_sweeps}
+  \small
+  \begin{tabular}{llrrrrr}
+    \toprule
+    Case & Variant & $k/r$ & $E_o$ & $E_f$ & $T$ (s) & $T_{\mathrm{full}}$ (s) \\
+    \midrule
+    Native coarse  & WRR (metric G)    & 24/76 & $1.70\times 10^{-12}$ & --- & 13.5   & 0.41   \\
+    Native refined & WRR (metric G)    & 6/32  & $4.48\times 10^{-9}$  & --- & 2.56   & 10     \\
+    Chain S        & fixed weighted    & 3/12  & $7.79\times 10^{-6}$  & $3.97\times 10^{-6}$  & 0.0246 & 0.0523 \\
+    Chain S        & fixed plain       & 3/12  & $2.68\times 10^{-7}$  & $7.01\times 10^{-9}$  & 0.0242 & 0.0523 \\
+    Chain S        & adaptive weighted & 3/24  & $1.73\times 10^{-12}$ & $4.47\times 10^{-14}$ & 0.0433 & 0.0523 \\
+    Chain S        & adaptive plain    & 3/24  & $1.73\times 10^{-12}$ & $4.47\times 10^{-14}$ & 0.0438 & 0.0523 \\
+    Chain N        & fixed weighted    & 3/12  & $5.37\times 10^{-6}$  & $3.46\times 10^{-6}$  & 0.024  & 0.0486 \\
+    Chain N        & fixed plain       & 3/12  & $5.21\times 10^{-7}$  & $6.00\times 10^{-9}$  & 0.0247 & 0.0486 \\
+    Chain N        & adaptive weighted & 3/24  & $4.00\times 10^{-13}$ & $3.96\times 10^{-13}$ & 0.0427 & 0.0486 \\
+    Chain N        & adaptive plain    & 3/24  & $1.03\times 10^{-11}$ & $7.03\times 10^{-14}$ & 0.0445 & 0.0486 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\emph{Metrics.} $k$ counts full-size factorizations; $r$ is retained rank. Errors are dimensionless. Native $E_o$
+is the maximum, over requested result arrays, of $\max_a |o_a^{\mathrm{WRR}} - o_a^{\mathrm{full}}| / \max_a |o_a^{\mathrm{full}}|$,
+where $a$ indexes entries of one array (one field/frequency or one output history). Chain $E_o$ normalizes each
+probe's error by its full-band reference peak. Denominators are floored at $10^{-300}$. $E_f$ is the maximum
+relative physical field 2-norm error. A dash means not evaluated.
+
+\emph{Timing scope.} Native $T$ and $T_{\mathrm{full}}$ include the complete process, assembly and field/history
+writing. Chain $T$ includes equilibration, basis construction, final projection, queries and writing six probe
+histories; $T_{\mathrm{full}}$ includes independent direct solves and the same output work. Both chain timings
+exclude interpreter startup; candidate $T$ also excludes oracle validation and diagnostics. Compare timings within
+a case.
+
+\emph{Cases.} Native coarse/refined: $n=169/8380$, public ring subdivision factors $1/8$. Chains: $n=384$, S
+symmetric and N nonsymmetric. Fixed pairs share exactly the same $V$ and use LSPG. Adaptive pairs start with eight
+directions per shift; final projections are metric Galerkin (S) and LSPG (N). No native result was admitted by the
+route.
+
+Against the classic full-order solver, the refined native problem shows an end-to-end gain of approximately
+$3.9\times$, while the small native problem loses time. This is the expected boundary: replacing many full-size
+factorizations pays off when factorization and assembly dominate, while interpreter startup, input checks, basis
+work and output overheads can dominate a small system. The factorization reduction is real, but it is not itself a
+timing speedup. The coarse run exhausts its shift and candidate-point budgets, while the refined run stops on
+repeated enrichment. Both finish above the training target. Their independent forward comparisons establish
+sampled accuracy, not training convergence. The coarse result also shows that resolving small indicator variations
+can add construction work without a corresponding forward-accuracy benefit.
+
+A separate diagnostic comparison on an application kit evaluated adaptive against fixed-grid WRR. Its full kit
+time was about $1.16\times$ the fixed-grid time, with small detected output changes in three cases at shared
+frequencies. Background load invalidated timing qualification, and differing frequency grids prevent a complete
+output comparison. This is a different comparator from the ring experiment. The mixed evidence supports an opt-in
+policy with case-specific validation, not replacing the fixed-grid default.
+
+Weighting is not a universal improvement. On the fixed small basis, both controlled systems are less accurate with
+the envelope weight. In the eight-direction chain experiment, the initial shifts already suffice: the symmetric
+runs construct the same basis and produce the same final Galerkin answer: its projection no longer uses $D$. In
+the nonsymmetric branch, weighted LSPG improves the band-normalized probe error while the unweighted run has the
+smaller field norm error. These initial-basis results do not establish a benefit from adaptive shift selection.
+The smaller-enrichment supporting experiment exercises that selection and needs more weighted shifts.
+
+\section{Practical limits and outlook}
+
+The approximate payoff condition can be expressed without a hardware-specific speedup model:
+\begin{equation}\tag{10}\label{eq:payoff}
+  T_{\mathrm{inputs}} + T_{\mathrm{basis}} + T_{\mathrm{projection}}
+  + N_f T_{\mathrm{query}} + T_{\mathrm{outputs}}
+  < T_{\mathrm{direct\ sweep}} .
+\end{equation}
+Factorization reuse supplies the opportunity; QR construction, input interpolation and full-field reconstruction
+remain real costs. Online linear histories can avoid full reconstruction, but full fields retain
+dimension-dependent work. Break-even depends on the input laws, retained rank, requested outputs, backend and
+frequency count. The supporting material records the timing boundaries rather than extrapolating a universal
+threshold.
+
+The native route requires a qualified remainder-free affine acoustic family. Nonlinear and multiharmonic problems,
+unsupported factor pieces, sweep variables, sessions and systems without acoustic pressure unknowns are outside
+its current contract. Finite input and symmetry checks can miss between-sample behavior. A small backward error
+need not imply a small forward error near resonance; local or entire-band forward guarantees would require
+conditioning or independent error bounds that are not supplied here.
+
+Pole extraction, shared-design reduction and viscoelastic time histories are possible extensions requiring
+separate formulations and validation. They are outside the present harmonic-sweep method.
+
+\appendix
+
+\section{Reproducibility}\label{sec:reproducibility}
+
+The LaTeX source of this preprint, the vector workflow diagram and the public axisymmetric piezo-ring mesh
+generator (\texttt{make\_ring.py}) are archived alongside this preprint in \texttt{wrr-reproduce.zip}. Validation
+records, raw outputs and complete provenance for the original experiments are retained separately; no JSON
+measurement receipts are bundled here.
+
+The native measurements were collected on a custom WRR-enabled openCFS build with the adaptive-training opt-in
+enabled. The measured environment uses CPython~3.14.4, NumPy~2.5.2, SciPy~1.18.1, h5py~3.16.0, MUMPS~5.8.2 and
+MKL~2025.0.1 on Linux, compiled with GCC~15.2.0 in Release mode with OpenMP and native architecture tuning off
+and \texttt{-O3 -ffp-contract=off -fno-fast-math}.
+
+For native comparisons, classic and WRR use the same openCFS executable, generated mesh, materials, frequency
+list and outputs. The chain oracle uses independent SuperLU solutions in physical coordinates. No reference
+response enters construction. In the native comparison harness, inherited training controls are cleared, adaptive
+training is explicitly enabled for the WRR arm and verified in the run record, while the classic arm remains a
+full-order solve. In the algebraic chain harness, adaptive grid refinement is toggled independently of adaptive
+basis enrichment on a fixed candidate grid.
+
+These comparisons document the stated experiments and do not establish that adaptive training is faster for
+another workload; include complete process and output costs when comparing policies.
+
+\begin{table}[ht]
+  \centering
+  \caption{Opt-in native adaptive-training policy and independent construction limits used in the experiments. Search resolution is empirical; $\alpha$ and the budgets express accuracy--cost choices, not universal optima.}
+  \label{tab:controls}
+  \small
+  \begin{tabular}{llp{0.46\linewidth}}
+    \toprule
+    Control & Value & Role \\
+    \midrule
+    Anchor set       & Requested frequencies & Fix the focus median within each basis stage. \\
+    Candidate grid   & Adaptive & Retain anchors, test interval midpoints and refine by Eq.~\eqref{eq:8c}. \\
+    Resolution fraction & $\alpha = 0.1$ & Relative allowance for observed interpolation defects. \\
+    Candidate budget & $\max(4097, 4N_A - 3)$ points & Retain $N_A$ anchors and two guard levels; unresolved refinement prevents target convergence. \\
+    Indicator target & $\tau = 10^{-13}$ & Dimensionless sampled stopping threshold, independent of forward-error tolerances. \\
+    Shift budget     & 24 shifts & Limit shift selection; snapshot retries can require additional factorizations. \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The native grid is built from the requested sweep and observed indicator variation. The main-table chain
+experiments use an explicit fixed candidate grid: 81 equally spaced angular frequencies from 0.8 to
+$3.2~\mathrm{rad\,s}^{-1}$, with a 12-shift cap. The query grid has 201 points over the same band. Chains have
+384 unknowns, identity mass and damping $0.02\mathrm{i}\omega$. Their stiffness diagonal runs from 16 to 25, with
+the first six entries replaced by $[1, 2, 3, 5, 7, 9]$, adjacent coupling $-0.05$, and an extra upper-diagonal
+$0.1$ in the nonsymmetric case. The generator specifies the unequal loads. Fixed-basis comparisons use shifts at
+0.8, 2 and $3.2~\mathrm{rad\,s}^{-1}$ and four directions per shift; adaptive comparisons use eight directions,
+except the explicit four-direction study.
+
+The native generator starts from the public \texttt{SweepPiezoRingWaterAxi} Testsuite deck, using 201 frequencies
+from 20 to 130~kHz. Subdivision changes only the mesh and corresponding interface indices. The code records every
+numerical source/provider digest and all experimental controls. The reconstruction programs identify the actual
+openCFS upstream separately from the overview citation.
+
+Reported measurements retain up to three significant digits. Native wall times include process startup, assembly,
+input checks, basis construction, queries, requested output and shutdown. Chain timings exclude interpreter
+startup; candidate timing also excludes the oracle and forward diagnostics. Classic/WRR native launch order
+alternates across three repetitions. These are elapsed times in a shared host environment, not hardware ceilings
+or confidence intervals.
+
+The independent weighted-chain field/probe gate is $10^{-7}$; the native result-array gate is $10^{-6}$ relative
+to each array's reference peak. These are separate from the snapshot gate $10^{-12}$, refinement early exit
+$10^{-15}$ and sampled indicator target $10^{-13}$.
+
+\section{Supporting results}
+
+\subsection{Native timing comparison}
+
+Table~\ref{tab:native_timing} compares complete runs with the same outputs; ratios above one favor WRR. Model
+construction includes input adaptation, equilibration, training and final projection, including shift solves.
+Remaining process work comprises startup, native preparation and shutdown.
+
+\begin{table}[ht]
+  \centering
+  \caption{Native complete-run comparison and WRR cost components. Times are median elapsed seconds over three repetitions.}
+  \label{tab:native_timing}
+  \small
+  \textbf{(a) Complete runs: directly comparable elapsed times}\\[4pt]
+  \begin{tabular}{lrrr}
+    \toprule
+    Case & Classic full-order total (s) & WRR total (s) & Classic / WRR ratio ($\times$) \\
+    \midrule
+    Native coarse  & \textbf{0.41} & \textbf{13.5} & 0.03 \\
+    Native refined & \textbf{10}   & \textbf{2.56} & 3.9  \\
+    \bottomrule
+  \end{tabular}
+
+  \vspace{8pt}
+  \textbf{(b) WRR components: disjoint measured intervals}\\[4pt]
+  \begin{tabular}{lrrr}
+    \toprule
+    Case & Model construction (s) & Queries and output (s) & Remaining process work (s) \\
+    \midrule
+    Native coarse  & 12.7 & 0.3  & 0.5  \\
+    Native refined & 1.06 & 0.75 & 0.72 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Components sum to the complete WRR time within each repetition. Separately rounded component medians need not sum
+to the median total. Ratios use complete-run totals.
+
+\subsection{Smaller enrichment and adaptive selection}
+
+Each pair uses the same equilibrated system, initial shifts, training grid and cap, but chooses its basis
+independently with four directions per shift. The same numerical tolerance is applied to different indicators:
+unweighted normwise backward error or the weighted envelope residual. Equal indicator tolerances are not equal
+forward-error targets.
+
+\begin{table}[ht]
+  \centering
+  \caption{Adaptive training with four directions per shift. $k/r$ denotes factorization count / retained rank; $E_o$ and $E_f$ are dimensionless errors defined in Table~\ref{tab:public_sweeps}.}
+  \label{tab:small_enrichment}
+  \small
+  \begin{tabular}{llrrr}
+    \toprule
+    Case & Variant & $k/r$ & $E_o$ & $E_f$ \\
+    \midrule
+    Chain S & weighted & 6/19 & $9.61\times 10^{-13}$ & $4.47\times 10^{-14}$ \\
+    Chain S & plain    & 4/16 & $9.62\times 10^{-13}$ & $4.48\times 10^{-14}$ \\
+    Chain N & weighted & 6/19 & $9.15\times 10^{-14}$ & $1.02\times 10^{-13}$ \\
+    Chain N & plain    & 4/16 & $7.98\times 10^{-11}$ & $4.72\times 10^{-14}$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Stopping, gates and experiment records}
+
+Native coarse stops at the shift budget; native refined stops at repeated enrichment. Their final sampled
+indicators are $9.51\times 10^{-12}$ and $2.82\times 10^{-11}$. The coarse search exhausts its candidate-point
+budget; the refined search meets its empirical resolution test. Neither reaches the indicator target. All snapshot
+solves pass their separate backward-error gate. These are construction statistics, not forward admission.
+
+\subsection{Empirical-grid sensitivity}
+
+A separate chain experiment replaces only the fixed candidate grid by the adaptive search, with eight directions
+per shift and the same construction limits. Both weighted runs exhaust the twelve-shift budget, whereas both
+unweighted runs meet their sampled indicator target after the initial shifts. Both final projection branches still
+pass the independent physical-field and probe gates. The additional weighted construction produces no material
+forward-accuracy improvement over the fixed-grid experiment. At the final stage, one weighted case also exhausts
+its candidate-point budget.
+
+Together with the coarse native result, this exposes a practical limitation: resolving indicator variation can add
+substantial work when the response is already accurate at the query frequencies. Finite-precision fluctuations or
+unresolved variation must not be promoted to either convergence or useful basis information. The experiment
+records retain each stage's grid status; the conditional allocation bounds do not imply that the empirical search
+is cost-optimal.
+
+The experiment records include complete-row QR residual identity checks with a cancellation-aware scale and
+independent full-row least-squares comparisons. Finite-precision discrepancies between minimizers are retained.
+
+\section*{Literature scope and unresolved gaps}
+\addcontentsline{toc}{section}{Literature scope and unresolved gaps}
+
+The apparent novelty claim concerns the particular snapshot-envelope diagonal weight. The accessible
+structural-acoustic, preconditioned LSPG, rational Krylov, dimensionally scaled projection, stable affine-residual
+and adaptive-deflation formulations were compared at equation level. Their reduced spaces, residual minimization,
+greedy selection, factored residual evaluation and preconditioning are established ingredients. None of these
+should be treated as a new general principle of WRR.
+
+The literature search is not exhaustive. Additional structural-acoustic and electromagnetic reduction articles and
+thesis material remain to be reviewed; unavailable full text is not evidence that a construction is absent. The
+original Oettli--Prager article was not re-read; the operational backward-error comparison uses the accessible
+LAPACK source. Complex and structure-preserving perturbation conventions require care. If an equivalent
+snapshot-envelope construction is identified, the novelty statement should be narrowed accordingly. The
+controlled numerical examples establish behavior for the stated systems, not a universal advantage for weighting.
+
+\bibliographystyle{plainnat}
+\bibliography{wrr_refs}
+
+\end{document}
